@@ -1,0 +1,47 @@
+
+// ==UserScript==
+// @name         Pixlbricks Bowling v2 (GitHub loader)
+// @namespace    local.experiment
+// @version      4.0.1
+// @description  Loads the bowling code from your GitHub repository and runs it.
+// @match        https://pixlbricks.com/*
+// @match        https://play.pixlbricks.com/*
+// @run-at       document-start
+// @grant        GM_xmlhttpRequest
+// @connect      raw.githubusercontent.com
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // Replace USERNAME, REPOSITORY, and BRANCH with your GitHub details.
+    const REMOTE_SCRIPT =
+        'https://raw.githubusercontent.com/USERNAME/REPOSITORY/BRANCH/bowling-core.js';
+
+    GM_xmlhttpRequest({
+        method: 'GET',
+        url: REMOTE_SCRIPT,
+        onload: function (response) {
+            if (response.status < 200 || response.status >= 300) {
+                console.error('[Bowling loader] GitHub returned HTTP', response.status);
+                return;
+            }
+
+            try {
+                // Run the downloaded IIFE in the userscript's page-facing context.
+                const run = new Function('window', 'document', response.responseText);
+                run(window, document);
+                console.info('[Bowling loader] Remote bowling code executed.');
+            } catch (error) {
+                console.error('[Bowling loader] Could not execute remote code:', error);
+            }
+        },
+        onerror: function (error) {
+            console.error('[Bowling loader] Could not download remote code:', error);
+        },
+        ontimeout: function () {
+            console.error('[Bowling loader] Download timed out.');
+        },
+        timeout: 20000
+    });
+})();
