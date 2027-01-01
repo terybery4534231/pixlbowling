@@ -118,7 +118,7 @@ A few things to remember:
 
 The multiplayer connection uses a public MQTT broker, so avoid using private or sensitive information as your room code.
 
-## 🛠️ Project Structure
+##  Project Structure
 
 ```text
 pixlbowling/
