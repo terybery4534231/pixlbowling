@@ -1,14 +1,58 @@
-// Bowl button — standard click works with mouse and touch
-btn.addEventListener('click', e => {
-    e.preventDefault();
-    try {
-        if (!state.bowlingMode) {
-            enterBowlingMode();
-        } else {
-            onBowlTap();
+// ==UserScript==
+// @name         Pixlbricks Bowling v2 - Loader
+// @namespace    local.experiment
+// @version      4.1.0
+// @description  Loads the bowling script from GitHub
+// @match        https://pixlbricks.com/*
+// @match        https://play.pixlbricks.com/*
+// @run-at       document-start
+// @grant        GM_xmlhttpRequest
+// @connect      raw.githubusercontent.com
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const REMOTE_SCRIPT =
+        'https://raw.githubusercontent.com/terybery4534231/pixlbowling/main/bowling_core';
+
+    console.log('[Bowling Loader] Starting...');
+
+    GM_xmlhttpRequest({
+        method: 'GET',
+        url: REMOTE_SCRIPT,
+        timeout: 20000,
+
+        onload: function (response) {
+            if (response.status !== 200) {
+                console.error(
+                    '[Bowling Loader] Download failed. HTTP status:',
+                    response.status
+                );
+                return;
+            }
+
+            const code = response.responseText;
+
+            if (!code || !code.trim()) {
+                console.error('[Bowling Loader] GitHub returned an empty script.');
+                return;
+            }
+
+            try {
+                new Function(code)();
+                console.log('[Bowling Loader] Bowling script loaded successfully.');
+            } catch (error) {
+                console.error('[Bowling Loader] Script execution failed:', error);
+            }
+        },
+
+        onerror: function (error) {
+            console.error('[Bowling Loader] Network error:', error);
+        },
+
+        ontimeout: function () {
+            console.error('[Bowling Loader] Request timed out.');
         }
-    } catch (err) {
-        logErr('button: ' + err.message);
-        console.error('[Bowling] button error:', err);
-    }
-});
+    });
+})();
