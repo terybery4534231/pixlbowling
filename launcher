@@ -13,10 +13,8 @@
 
 (function () {
     'use strict';
-
-    // Replace USERNAME, REPOSITORY, and BRANCH with your GitHub details.
     const REMOTE_SCRIPT =
-        'https://raw.githubusercontent.com/USERNAME/REPOSITORY/BRANCH/bowling-core.js';
+        'https://raw.githubusercontent.com/terybery4534231/pixlbowling/main/bowling_core';
 
     GM_xmlhttpRequest({
         method: 'GET',
