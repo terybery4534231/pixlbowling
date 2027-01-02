@@ -4,6 +4,8 @@
     'use strict';
 
     // ============ Constants ============
+    const VERSION = '5.1.0';   // shown under the ROOM button
+
     // Alley geometry (local coordinates relative to alley root)
     const LANE_WIDTH  = 8;
     const LANE_HALF   = LANE_WIDTH / 2;
@@ -1143,6 +1145,7 @@
 .pbSide{display:flex;justify-content:space-between;align-items:center}
 .pbSide>div{display:flex;flex-direction:column;gap:6px;width:86px}
 .pbSide button,#pbWin button{background:#33456b;border-radius:8px;padding:8px 6px;font-size:11px}
+#pbVer{font-size:9px;line-height:11px;color:#9db4d8}
 #pbColor{width:100%;height:30px;border:0;padding:0;background:none}
 #pbPop{left:50%;top:38%;transform:translate(-50%,-50%);font-size:40px;font-weight:900;color:#ffd60a;text-shadow:0 3px 0 #c1121f,0 0 14px #000;white-space:nowrap;pointer-events:none}
 #pbWin{left:50%;top:50%;transform:translate(-50%,-50%);width:250px;background:#101a33;border:3px solid #f4b400;border-radius:16px;padding:18px;text-align:center}
@@ -1160,7 +1163,7 @@
     const cardBox = node('pbCard', '<div id="pbRows"></div><div id="pbBanner"></div>');
     const panel = node('pbPanel', `<div class="pbLbl">POWER</div><div class="pbMeter"><div id="pbPow"></div></div>
 <div class="pbLbl">AIM</div><div class="pbMeter"><div id="pbAim"></div></div>
-<div class="pbSide"><div><button id="pbExit" type="button">EXIT</button><button id="pbRoom" type="button">ROOM</button></div>
+<div class="pbSide"><div><button id="pbExit" type="button">EXIT</button><button id="pbRoom" type="button">ROOM</button><span id="pbVer">v${VERSION}</span></div>
 <button id="pbGo" type="button"></button>
 <div><input id="pbColor" type="color" aria-label="Ball colour"><button id="pbMute" type="button">SOUND ON</button></div></div>`);
     const pop = node('pbPop', '');
