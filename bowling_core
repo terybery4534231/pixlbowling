@@ -4,20 +4,6 @@
     'use strict';
 
     // ============ Constants ============
-    const SYNC_BASE = 880000000;
-    const LANE_SLOTS = 16;
-    const SYNC_RANGE = 100000;
-    const SLOT_PIN0 = 0;      // 0..9
-    const SLOT_BALL = 10;
-    const SLOT_POS  = 11;
-    const SLOT_META = 12;
-
-    const RATE_ACTIVE = 100;  // 10Hz during roll
-    const RATE_IDLE   = 200;  // 5Hz when idle
-
-    const laneId = Math.floor(Math.random() * 1000);
-    const laneBase = SYNC_BASE + laneId * LANE_SLOTS;
-
     // Alley geometry (local coordinates relative to alley root)
     const LANE_WIDTH  = 8;
     const LANE_HALF   = LANE_WIDTH / 2;
@@ -37,6 +23,7 @@
     ];
 
     const PLAYER_LOCAL_Z = -6;
+    const REACH = 2.3;        // how far a flying pin can knock another
 
     // Timing
     const POWER_CYCLE_MS = 1400;
@@ -55,20 +42,16 @@
         bowlingMode: false,
         alleyRoot: null,
         alleyX: 0, alleyY: 300, alleyZ: 0,
-        skyPlatId: null,
-        ownSim: null,
 
         phase: 'ready',
         phaseStart: 0,
         power: 0, powerLocked: 0,
         aim: 0, aimLocked: 0,
-        lastSendAt: 0,
         backCount: 0,
         errors: [],
 
         pins: [],
         ball: null,
-        score: 0,
         resultText: '',
         savedPlayerPos: null,
         savedPlayerFacing: 0
@@ -80,7 +63,7 @@
     function logErr(m) {
         state.errors.push(String(m));
         if (state.errors.length > 8) state.errors.shift();
-        console.log('[Bowling v2] err:', m);
+        console.log('[PixlBowling] err:', m);
     }
 
     function getTHREE() {
@@ -90,14 +73,63 @@
         return state.THREE;
     }
 
+    // ============ Scoring ============
+    // Turns a list of pins-per-ball into a ten-frame scorecard
+    function card(r) {
+        const frames = [];
+        let i = 0, total = 0, open = true, done = 0, fresh = true;
+        const m = v => v || '-';
+        const add = (marks, pts) => {
+            if (pts === null) open = false; else if (open) total += pts;
+            frames.push({ marks, sum: open ? total : '' });
+        };
+        for (let f = 0; f < 9 && i < r.length; f++) {
+            const a = r[i], b = r[i + 1], c = r[i + 2];
+            if (a === 10) { add(['', 'X'], c === undefined ? null : 10 + b + c); i++; done++; continue; }
+            if (b === undefined) { add([m(a), ''], null); fresh = false; i++; break; }
+            const spare = a + b === 10;
+            add([m(a), spare ? '/' : m(b)], spare ? (c === undefined ? null : 10 + c) : a + b);
+            i += 2; done++;
+        }
+        if (done === 9) {
+            const t = r.slice(i), marks = [];
+            let rack = true, prev = 0;
+            for (const v of t) {
+                if (rack && v === 10) { marks.push('X'); }
+                else if (!rack && prev + v === 10) { marks.push('/'); rack = true; }
+                else { marks.push(m(v)); rack = !rack; }
+                prev = v;
+            }
+            const need = t.length >= 2 && (t[0] === 10 || t[0] + t[1] === 10) ? 3 : 2;
+            const over = t.length >= need;
+            if (t.length) add(marks, over ? t.reduce((x, y) => x + y, 0) : null);
+            if (over) done = 10;
+            fresh = rack;
+        }
+        return { frames, done, fresh, total };
+    }
+
     // ============ Relay (MQTT over WebSocket, separate from the game server) ============
     const WS = window.WebSocket;
     const BROKER = 'wss://broker.emqx.io:8084/mqtt';
-    const myId = Math.random().toString(36).slice(2, 10);
-    const net = { ws: null, room: '', status: 'off', opp: null, lastOpp: '', total: 0, throws: 0, anim: 0, last: 0, buf: [] };
+    const STORE = 'pbBowl';
+    let saved = {};
+    try { saved = JSON.parse(sessionStorage.getItem(STORE)) || {}; } catch (e) {}
+    const myId = saved.id || Math.random().toString(36).slice(2, 10);
+    const net = {
+        ws: null, status: 'off', opp: null, last: 0, buf: [], anim: 0,
+        room: saved.room || '', lastOpp: saved.lastOpp || '', game: saved.game || 0,
+        rolls: saved.rolls || [], down: saved.down || [], color: saved.color || 0xcc2222
+    };
+    function save() {
+        try {
+            sessionStorage.setItem(STORE, JSON.stringify({ id: myId, room: net.room, lastOpp: net.lastOpp,
+                game: net.game, rolls: net.rolls, down: net.down, color: net.color }));
+        } catch (e) {}
+    }
     const enc = new TextEncoder(), dec = new TextDecoder();
     const str = t => { const b = enc.encode(t); return [b.length >> 8, b.length & 255, ...b]; };
-    const topic = () => 'pbskyalley/v2/' + encodeURIComponent(net.room);
+    const topic = () => 'pbskyalley/v3/' + encodeURIComponent(net.room);
 
     function packet(head, body) {
         const len = [];
@@ -116,7 +148,7 @@
             for (const byte of new Uint8Array(ev.data)) net.buf.push(byte);
             readPackets();
         };
-        net.ws.onclose = () => { net.status = 'lost'; setTimeout(connect, 3000); };
+        net.ws.onclose = () => { net.status = 'lost'; setTimeout(connect, 2000); };
     }
     setInterval(() => packet(0xC0, []), 20000);
 
@@ -144,10 +176,10 @@
         if (net.status !== 'on') return;
         const b = state.ball;
         const data = Object.assign({
-            id: myId, total: net.total, throws: net.throws,
+            id: myId, game: net.game, rolls: net.rolls, col: net.color,
             av: state.me && state.me.avatar, ph: state.phase, anim: net.anim,
             ball: b && state.phase !== 'ready' ? [b.x, b.y, b.z] : null,
-            pins: state.pins.map(p => [p.x, p.y, p.z, p.rotX, p.rotZ])
+            pins: state.pins.map(p => [p.x, p.y, p.z, p.rotX, p.rotZ, p.gone ? 1 : 0])
         }, extra);
         packet(0x30, [...str(topic()), ...enc.encode(JSON.stringify(data))]);
         net.last = performance.now();
@@ -158,36 +190,52 @@
         if (performance.now() - net.last >= gap) publish();
     }
 
+    function newGame(game) {
+        net.game = game; net.rolls = []; net.down = [];
+        if (net.opp) net.opp.rolls = [];
+        save();
+        if (state.bowlingMode) resetForNextThrow();
+    }
+
     function onPeer(m) {
         if (!m || m.id === myId) return;
         const now = performance.now();
         if (net.opp && net.opp.id !== m.id && now - net.opp.seen < 5000) return; // room is full
         if (m.bye) { if (net.opp && net.opp.id === m.id) net.opp = null; return; }
-        if (net.lastOpp !== m.id) { net.lastOpp = m.id; net.total = 0; net.throws = 0; state.score = 0; } // new match
-        net.opp = { id: m.id, total: m.total, throws: m.throws, seen: now };
+        if (net.lastOpp !== m.id) { net.lastOpp = m.id; newGame(0); }
+        if (m.game > net.game) newGame(m.game);
+        const rolls = m.game === net.game && Array.isArray(m.rolls)
+            ? m.rolls.slice(0, 21).filter(v => Number.isInteger(v) && v >= 0 && v <= 10) : [];
+        net.opp = { id: m.id, rolls, seen: now };
         if (!state.bowlingMode) return;
         loadFigure(peer, m.av);
         peer.ph = m.ph;
+        if (peer.ball) { peer.ball.material.color.setHex(m.col >>> 0); peer.roll.material.color.setHex(m.col >>> 0); }
         if (peer.anim === null) peer.anim = m.anim;
         else if (m.anim !== peer.anim) { peer.anim = m.anim; peer.start = now; peer.rollAt = null; }
         if (m.ph === 'ready') peer.start = 0;
         peer.rollAt = m.ball ? [m.ball[0] + LANE_GAP, m.ball[1], m.ball[2]] : null;
         (m.pins || []).slice(0, peer.pins.length).forEach((p, i) => {
             peer.pins[i].to = [p[0] + LANE_GAP, p[1], p[2], p[3], p[4]];
+            peer.pins[i].group.visible = !p[5];
         });
     }
 
     const oppHere = () => net.opp && performance.now() - net.opp.seen < 5000;
-    // Fewer throws goes first; on a tie the lower id goes
-    const myTurn = () => !!oppHere() && (net.throws < net.opp.throws || (net.throws === net.opp.throws && myId < net.opp.id));
+    // One turn is one frame. Fewer finished frames goes first; on a tie the lower id goes
+    function myTurn() {
+        if (!oppHere()) return false;
+        const a = card(net.rolls).done, b = card(net.opp.rolls).done;
+        return a < 10 && (a < b || (a === b && myId < net.opp.id));
+    }
+    const matchOver = () => !!oppHere() && card(net.rolls).done === 10 && card(net.opp.rolls).done === 10;
     const turnText = () => net.status !== 'on' ? 'NET ' + net.status.toUpperCase()
-        : !oppHere() ? 'WAITING FOR PLAYER 2' : myTurn() ? 'YOUR TURN' : 'THEIR TURN';
+        : !oppHere() ? 'WAITING FOR PLAYER 2' : matchOver() ? 'GAME OVER' : myTurn() ? 'YOUR TURN' : 'THEIR TURN';
 
     function drawBoard() {
         const bd = state.board;
         if (!bd || !state.bowlingMode) return;
-        const them = oppHere() ? net.opp.total + ' (' + net.opp.throws + ')' : '-';
-        const lines = ['YOU: ' + net.total + ' (' + net.throws + ')', 'THEM: ' + them, turnText()];
+        const lines = ['YOU: ' + card(net.rolls).total, 'THEM: ' + (oppHere() ? card(net.opp.rolls).total : '-'), turnText()];
         const key = lines.join('|');
         if (key === bd.key) return;
         bd.key = key;
@@ -199,6 +247,51 @@
         c.textBaseline = 'middle';
         lines.forEach((t, i) => { c.fillStyle = i === 2 ? '#ffdd44' : '#ffffff'; c.fillText(t, 256, 36 + i * 60, 500); });
         bd.tex.needsUpdate = true;
+    }
+
+    // ============ Sound (made in code, no files) ============
+    let audio = null, noise = null, rollGain = null, muted = false;
+    function unlockAudio() {
+        const A = window.AudioContext || window.webkitAudioContext;
+        if (!A) return;
+        if (!audio) {
+            audio = new A();
+            noise = audio.createBuffer(1, audio.sampleRate, audio.sampleRate);
+            const d = noise.getChannelData(0);
+            for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+            const src = audio.createBufferSource(), low = audio.createBiquadFilter();
+            src.buffer = noise; src.loop = true;
+            low.type = 'lowpass'; low.frequency.value = 160;
+            rollGain = audio.createGain(); rollGain.gain.value = 0;
+            src.connect(low); low.connect(rollGain); rollGain.connect(audio.destination);
+            src.start();
+        }
+        if (audio.state === 'suspended') audio.resume();
+    }
+    function rumble(v) { if (rollGain) rollGain.gain.value = muted ? 0 : v; }
+    function burst(freq, dur, vol, delay) {
+        if (!audio || muted) return;
+        const t = audio.currentTime + (delay || 0), src = audio.createBufferSource();
+        const band = audio.createBiquadFilter(), g = audio.createGain();
+        src.buffer = noise; band.type = 'bandpass'; band.frequency.value = freq; band.Q.value = 3;
+        g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        src.connect(band); band.connect(g); g.connect(audio.destination);
+        src.start(t); src.stop(t + dur);
+    }
+    let lastCrack = 0;
+    function crack() {
+        if (performance.now() - lastCrack < 45) return;
+        lastCrack = performance.now();
+        burst(900 + Math.random() * 1400, 0.22, 0.9);
+    }
+    function jingle() {
+        if (!audio || muted) return;
+        [523, 659, 784, 1047].forEach((f, i) => {
+            const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * 0.12;
+            o.type = 'square'; o.frequency.value = f;
+            g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+            o.connect(g); g.connect(audio.destination); o.start(t); o.stop(t + 0.3);
+        });
     }
 
     // ============ Bowlers: real figures, pins and throw animation ============
@@ -250,12 +343,13 @@
 
     function standPins() {
         peer.pins.forEach((p, i) => {
+            p.group.visible = true;
             p.to = [state.alleyX + LANE_GAP + PINS_LOCAL[i][0], state.alleyY, state.alleyZ + PINS_LOCAL[i][1], 0, 0];
         });
     }
 
     function buildActors(T) {
-        own.ball = buildBallMesh(T, 0xcc2222);
+        own.ball = buildBallMesh(T, net.color);
         peer.ball = buildBallMesh(T, 0x1f5fd0);
         peer.roll = buildBallMesh(T, 0x1f5fd0);
         peer.roll.visible = peer.ball.visible = false;
@@ -537,11 +631,8 @@
         const me = state.me;
         if (!T || !me || !state.scene) { logErr('not ready'); return; }
 
-        if (!net.room) {
-            net.room = (window.prompt('Room code (same on both phones)', 'alley1') || '').trim().toLowerCase();
-            if (!net.room) return;
-            connect();
-        }
+        if (!net.room && !askRoom()) return;
+        if (!net.ws) connect();
 
         // Fixed sky anchor, the same for every player
         const skyY = 300, ax = 0, az = 0;
@@ -566,7 +657,6 @@
         state.phaseStart = performance.now();
         state.power = 0; state.aim = 0;
         state.powerLocked = 0; state.aimLocked = 0;
-        state.score = net.total;
         state.resultText = '';
         state.backCount = 0;
 
@@ -574,24 +664,6 @@
         removeBall();
         buildActors(T);
         snapPlayerToApproach();
-
-        // Local solid platform in ownSim so physics doesn't drop us
-        try {
-            if (state.ownSim && state.ownSim.addPart) {
-                const sid = 'skyplat_' + Date.now();
-                state.ownSim.addPart({
-                    id: sid,
-                    n: 'skyplat',
-                    p: [ax, skyY - 0.5, az + (LANE_LENGTH - APPROACH_LEN) / 2],
-                    s: [LANE_WIDTH + 10, 1, LANE_LENGTH + APPROACH_LEN + 10],
-                    r: [0, 0, 0],
-                    c: 0x556677,
-                    t: '',
-                    f: 0, solo: 1, ns: 1
-                });
-                state.skyPlatId = sid;
-            }
-        } catch (e) { logErr('plat: ' + e.message); }
 
         updateUI();
     }
@@ -624,13 +696,6 @@
         clearPins();
         removeBall();
         cleanupConfetti();
-
-        try {
-            if (state.ownSim && state.skyPlatId && state.ownSim.removePart) {
-                state.ownSim.removePart(state.skyPlatId);
-            }
-        } catch (e) {}
-        state.skyPlatId = null;
 
         // Restore player
         if (state.savedPlayerPos && state.me) {
@@ -695,6 +760,8 @@
             const wy = state.alleyY;
             const wz = state.alleyZ + lz;
             group.position.set(wx, wy, wz);
+            const gone = net.down.includes(i);
+            group.visible = !gone;
             state.scene.add(group);
             state.pins.push({
                 idx: i, group,
@@ -703,7 +770,7 @@
                 vx: 0, vz: 0,
                 rotX: 0, rotZ: 0,
                 tRotX: 0, tRotZ: 0,
-                hit: false, down: false
+                hit: false, down: gone, gone
             });
         }
     }
@@ -713,7 +780,7 @@
         if (!T || !state.alleyRoot) return;
         removeBall();
 
-        const mesh = buildBallMesh(T, 0xcc2222);
+        const mesh = buildBallMesh(T, net.color);
         const startX = state.alleyX;
         const startY = hand.y;
         const startZ = hand.z;
@@ -756,14 +823,13 @@
             net.anim = Date.now();
             startPhase('throwing');
             publish();
-        } else if (state.phase === 'result') {
-            if (now - state.phaseStart > 800) resetForNextThrow();
         }
     }
 
     function resetForNextThrow() {
         initPins();
         removeBall();
+        rumble(0);
         own.start = 0;
         state.resultText = '';
         state.power = 0; state.aim = 0;
@@ -866,16 +932,24 @@
                 b.vy = 0;
             }
 
-            // Off-lane
+            // Gutter: the ball drops in and can't touch the pins
             const localX = b.x - state.alleyX;
             const localZ = b.z - state.alleyZ;
-            if (Math.abs(localX) > LANE_HALF + 0.5 || localZ > LANE_LENGTH + 1) {
-                b.resting = true;
+            if (!b.gutter && Math.abs(localX) > LANE_HALF - 0.3 && localZ < 39) {
+                b.gutter = Math.sign(localX);
+                burst(140, 0.35, 1.2);
             }
+            if (b.gutter) {
+                b.x = state.alleyX + b.gutter * (LANE_HALF + 0.3);
+                b.y = floorY + BALL_R - 0.4;
+                b.vx = 0;
+            }
+            if (localZ > LANE_LENGTH - 0.5) { b.z = state.alleyZ + LANE_LENGTH - 0.5; b.vz = 0; b.resting = true; }
+            rumble(b.resting ? 0 : Math.min(0.9, b.vz / 30));
 
             // Ball <-> pin collisions
             for (const p of state.pins) {
-                if (p.down) continue;
+                if (p.down || b.gutter) continue;
                 const dx = p.x - b.x;
                 const dz = p.z - b.z;
                 const dist = Math.hypot(dx, dz);
@@ -884,9 +958,10 @@
                     const nz = dz / (dist || 1);
                     const rel = b.vx * nx + b.vz * nz;
                     if (rel > 0.5) {
-                        p.vx += nx * rel * 0.9;
-                        p.vz += nz * rel * 0.9;
+                        p.vx += nx * rel * 0.55 + (Math.random() - 0.5) * 3;
+                        p.vz += nz * rel * 0.45;
                         p.hit = true;
+                        crack();
                         b.vx -= nx * rel * 0.15;
                         b.vz -= nz * rel * 0.15;
                         const overlap = (BALL_R + PIN_R - dist) + 0.01;
@@ -919,81 +994,65 @@
                 const keep = Math.max(0, 1 - 2.5 * dt);
                 p.vx *= keep; p.vz *= keep;
 
-                if (p.hit) {
-                    if (!p.down) {
-                        const tx = Math.max(-1.5, Math.min(1.5, p.vz * 0.12));
-                        const tz = Math.max(-1.5, Math.min(1.5, -p.vx * 0.12));
-                        p.tRotX += (tx - p.tRotX) * Math.min(1, dt * 10);
-                        p.tRotZ += (tz - p.tRotZ) * Math.min(1, dt * 10);
-                    }
-                    p.rotX += (p.tRotX - p.rotX) * Math.min(1, dt * 12);
-                    p.rotZ += (p.tRotZ - p.rotZ) * Math.min(1, dt * 12);
-                    if (!p.down && (Math.abs(p.rotX) > 1.1 || Math.abs(p.rotZ) > 1.1)) {
-                        p.down = true;
-                        p.tRotX = (p.rotX >= 0 ? 1 : -1) * 1.55;
-                        p.tRotZ = (p.rotZ >= 0 ? 1 : -1) * 1.55;
-                    }
-                    if (Math.abs(p.tRotX - p.rotX) > 0.03 || Math.abs(p.tRotZ - p.rotZ) > 0.03) {
-                        anyPinMoving = true;
-                    }
+                // Any pin that takes a hit topples in the direction it is moving
+                if (p.hit && !p.down) {
+                    const len = Math.hypot(p.vx, p.vz) || 1;
+                    p.tRotX = p.vz / len * 1.55;
+                    p.tRotZ = -p.vx / len * 1.55;
+                    p.down = true;
+                }
+                if (p.down) {
+                    p.rotX += (p.tRotX - p.rotX) * Math.min(1, dt * 8);
+                    p.rotZ += (p.tRotZ - p.rotZ) * Math.min(1, dt * 8);
+                    if (Math.abs(p.tRotX - p.rotX) > 0.03 || Math.abs(p.tRotZ - p.rotZ) > 0.03) anyPinMoving = true;
                 }
                 p.group.position.set(p.x, p.y, p.z);
                 p.group.rotation.x = p.rotX;
                 p.group.rotation.z = p.rotZ;
             }
 
-            // Pin <-> pin collisions
-            for (let i = 0; i < state.pins.length; i++) {
-                const a = state.pins[i];
-                if (a.down) continue;
-                for (let j = i + 1; j < state.pins.length; j++) {
-                    const b2 = state.pins[j];
-                    if (b2.down) continue;
-                    const dx = b2.x - a.x;
-                    const dz = b2.z - a.z;
-                    const dist = Math.hypot(dx, dz);
-                    if (dist < PIN_R * 2 && dist > 0.001) {
-                        const nx = dx / dist;
-                        const nz = dz / dist;
-                        const overlap = PIN_R * 2 - dist;
-                        const relvx = a.vx - b2.vx;
-                        const relvz = a.vz - b2.vz;
-                        const reln = relvx * nx + relvz * nz;
-                        if (reln > 0.5) {
-                            const imp = reln * 0.7;
-                            a.vx -= nx * imp;
-                            a.vz -= nz * imp;
-                            b2.vx += nx * imp;
-                            b2.vz += nz * imp;
-                            a.hit = true; b2.hit = true;
-                        }
-                        a.x -= nx * overlap * 0.5;
-                        a.z -= nz * overlap * 0.5;
-                        b2.x += nx * overlap * 0.5;
-                        b2.z += nz * overlap * 0.5;
-                    }
+            // Pin <-> pin: a flying pin reaches further because it lies on its side
+            for (const a of state.pins) {
+                const av = Math.hypot(a.vx, a.vz);
+                if (a.gone || av < 1.2) continue;
+                for (const c of state.pins) {
+                    if (c === a || c.down) continue;
+                    const dx = c.x - a.x, dz = c.z - a.z, dist = Math.hypot(dx, dz) || 1;
+                    if (dist > REACH || (a.vx * dx + a.vz * dz) / dist < 1) continue;
+                    c.vx += dx / dist * av * 0.65 + (Math.random() - 0.5) * 2;
+                    c.vz += dz / dist * av * 0.65;
+                    a.vx *= 0.75; a.vz *= 0.75;
+                    c.hit = true;
+                    crack();
                 }
             }
 
             // Settle detection
-            if (b.resting && !anyPinMoving) {
-                const knocked = state.pins.filter(p => p.down).length;
-                state.resultText = knocked === 10 ? 'STRIKE!' : (knocked + ' PINS');
-                net.total += knocked;
-                net.throws++;
-                state.score = net.total;
-                if (knocked === 10) {
-                    spawnConfetti({ x: state.alleyX, y: state.alleyY + 4, z: state.alleyZ + 44 });
-                }
-                startPhase('result');
-                publish();
-                updateUI();
-            }
+            if (now - state.phaseStart > 7000) b.resting = true;
+            if (b.resting && !anyPinMoving) finishRoll();
         }
 
         if (state.phase === 'result') {
             if (now - state.phaseStart > RESULT_HOLD_MS) resetForNextThrow();
         }
+    }
+
+    function finishRoll() {
+        const knocked = state.pins.filter(p => p.down && !p.gone).length;
+        const full = net.down.length === 0;
+        net.rolls.push(knocked);
+        const next = card(net.rolls);
+        net.down = next.fresh || next.done === 10 ? [] : state.pins.filter(p => p.down).map(p => p.idx);
+        save();
+        rumble(0);
+        const strike = full && knocked === 10, spare = !full && knocked + (10 - state.pins.filter(p => !p.gone).length) === 10;
+        state.resultText = strike ? 'STRIKE!' : spare ? 'SPARE!' : state.ball.gutter ? 'GUTTER BALL' : knocked + (knocked === 1 ? ' PIN' : ' PINS');
+        if (strike || spare) {
+            jingle();
+            spawnConfetti({ x: state.alleyX, y: state.alleyY + 4, z: state.alleyZ + 44 });
+        }
+        startPhase('result');
+        publish();
     }
 
     // ============ Player capture + putBack logging ============
@@ -1024,7 +1083,7 @@
             proto.putBack = function (x, y, z) {
                 if (state.bowlingMode) {
                     state.backCount++;
-                    console.log('[Bowling v2] server back correction #' + state.backCount, x, y, z);
+                    console.log('[PixlBowling] server back correction #' + state.backCount, x, y, z);
                 }
                 return origPutBack.call(this, x, y, z);
             };
@@ -1035,22 +1094,6 @@
     if (!wrapPlayer()) {
         const t = setInterval(() => { if (wrapPlayer()) clearInterval(t); }, 200);
     }
-
-    // ============ ownSim capture ============
-    (function wrapPhysics() {
-        const P = window.Physics && window.Physics.prototype;
-        if (!P || !P.step) return;
-        const origStep = P.step;
-        let captured = false;
-        P.step = function (...args) {
-            if (!captured && this && this.chars && this.chars.length > 0) {
-                state.ownSim = this;
-                captured = true;
-                P.step = origStep;
-            }
-            return origStep.apply(this, args);
-        };
-    })();
 
     // ============ Main loop ============
     let lastFrame = 0;
@@ -1073,179 +1116,145 @@
     requestAnimationFrame(loop);
 
     // ============ UI ============
-    const container = document.createElement('div');
-    container.style.cssText = [
-        'position:fixed', 'z-index:999999', 'top:300px', 'right:12px',
-        'display:flex', 'flex-direction:column', 'align-items:center', 'gap:6px',
-        'touch-action:none',
-        'user-select:none', '-webkit-user-select:none', '-webkit-touch-callout:none',
-        'font-family:monospace'
-    ].join(';');
+    const css = document.createElement('style');
+    css.textContent = `
+.pbx{position:fixed;z-index:999999;font-family:system-ui,sans-serif;color:#fff;user-select:none;-webkit-user-select:none;touch-action:none}
+.pbx button{border:0;color:#fff;font-weight:800;font-family:inherit;cursor:pointer;touch-action:none}
+#pbOpen{right:12px;top:45%;padding:12px 16px;border-radius:30px;background:#c1121f;box-shadow:0 4px 0 #780000;font-size:15px}
+#pbCard{left:50%;top:44px;transform:translateX(-50%);width:min(98vw,540px);background:#101a33;border:2px solid #f4b400;border-radius:10px;padding:4px}
+.pbRow{display:grid;grid-template-columns:38px repeat(9,1fr) 1.5fr 34px;gap:1px;margin:2px 0;text-align:center;font-size:11px}
+.pbRow>div{background:#f7f1df;color:#14213d;border-radius:3px;min-width:0;overflow:hidden;line-height:15px}
+.pbRow>.pbName,.pbRow>.pbTot{background:#c1121f;color:#fff;font-weight:800;line-height:30px}
+.pbRow i{display:block;font-style:normal;font-weight:800;min-height:15px;letter-spacing:2px}
+.pbRow>.pbNow{background:#ffd60a}
+#pbBanner{text-align:center;font-weight:900;font-size:13px;letter-spacing:1px;color:#ffd60a}
+#pbPanel{left:50%;bottom:calc(10px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);width:min(94vw,360px);background:linear-gradient(#1d2d50,#0b132b);border:2px solid #f4b400;border-radius:18px;padding:10px;text-align:center}
+.pbMeter{position:relative;height:14px;border-radius:7px;background:#000;overflow:hidden;margin:3px 0 7px;font-size:0}
+#pbPow{height:100%;width:0;background:linear-gradient(90deg,#2dc653,#ffd60a,#e5383b)}
+#pbAim{position:absolute;top:0;left:50%;width:14px;height:14px;margin-left:-7px;border-radius:50%;background:#fff}
+.pbLbl{font-size:10px;font-weight:800;color:#9db4d8;text-align:left}
+#pbGo{width:84px;height:84px;border-radius:50%;font-size:15px;background:radial-gradient(circle at 32% 28%,#ff6b6b,#c1121f 55%,#5c0000);box-shadow:0 5px 10px #0009}
+#pbGo.off{filter:grayscale(1) brightness(.7)}
+.pbSide{display:flex;justify-content:space-between;align-items:center}
+.pbSide>div{display:flex;flex-direction:column;gap:6px;width:86px}
+.pbSide button,#pbWin button{background:#33456b;border-radius:8px;padding:8px 6px;font-size:11px}
+#pbColor{width:100%;height:30px;border:0;padding:0;background:none}
+#pbPop{left:50%;top:38%;transform:translate(-50%,-50%);font-size:40px;font-weight:900;color:#ffd60a;text-shadow:0 3px 0 #c1121f,0 0 14px #000;white-space:nowrap;pointer-events:none}
+#pbWin{left:50%;top:50%;transform:translate(-50%,-50%);width:250px;background:#101a33;border:3px solid #f4b400;border-radius:16px;padding:18px;text-align:center}
+#pbWin h2{margin:0 0 8px;color:#ffd60a}`;
 
-    const handle = document.createElement('div');
-    handle.textContent = '≡';
-    handle.style.cssText = [
-        'width:80px', 'height:20px', 'line-height:20px', 'text-align:center',
-        'background:#222', 'color:#aaa', 'border-radius:4px', 'cursor:move',
-        'font:bold 14px monospace', 'touch-action:none'
-    ].join(';');
+    function node(id, html) {
+        const d = document.createElement('div');
+        d.id = id; d.className = 'pbx'; d.innerHTML = html;
+        // taps on our UI shouldn't move the game camera
+        ['pointerdown', 'touchstart', 'mousedown'].forEach(t => d.addEventListener(t, e => e.stopPropagation()));
+        return d;
+    }
+    const openBox = node('pbOpen', '<button id="pbOpen" class="pbx" type="button">🎳 BOWL</button>');
+    openBox.removeAttribute('id'); openBox.className = '';
+    const cardBox = node('pbCard', '<div id="pbRows"></div><div id="pbBanner"></div>');
+    const panel = node('pbPanel', `<div class="pbLbl">POWER</div><div class="pbMeter"><div id="pbPow"></div></div>
+<div class="pbLbl">AIM</div><div class="pbMeter"><div id="pbAim"></div></div>
+<div class="pbSide"><div><button id="pbExit" type="button">EXIT</button><button id="pbRoom" type="button">ROOM</button></div>
+<button id="pbGo" type="button"></button>
+<div><input id="pbColor" type="color" aria-label="Ball colour"><button id="pbMute" type="button">SOUND ON</button></div></div>`);
+    const pop = node('pbPop', '');
+    const win = node('pbWin', '<h2 id="pbWho"></h2><p id="pbFinal"></p><button id="pbAgain" type="button">PLAY AGAIN</button>');
+    const all = [css, openBox, cardBox, panel, pop, win];
+    const ui = {};
 
-    const phaseEl = document.createElement('div');
-    phaseEl.style.cssText = 'font:bold 12px monospace;color:#fff;background:rgba(0,0,0,.65);padding:3px 8px;border-radius:4px;';
+    function askRoom() {
+        const r = (window.prompt('Room code (same for both players)', net.room || 'alley1') || '').trim().toLowerCase();
+        if (!r) return false;
+        if (r !== net.room) {
+            publish({ bye: 1 });
+            net.room = r; net.opp = null; net.lastOpp = '';
+            newGame(0);
+            if (net.ws) { net.status = 'connecting'; net.ws.close(); }
+        }
+        return true;
+    }
 
-    const powerWrap = document.createElement('div');
-    powerWrap.style.cssText = 'width:180px;height:14px;background:#222;border-radius:7px;position:relative;overflow:hidden;';
-    const powerFill = document.createElement('div');
-    powerFill.style.cssText = 'height:100%;width:0%;background:linear-gradient(90deg,#44dd44,#dddd44,#dd4444);';
-    powerWrap.appendChild(powerFill);
-
-    const aimWrap = document.createElement('div');
-    aimWrap.style.cssText = 'width:180px;height:14px;background:#222;border-radius:7px;position:relative;overflow:hidden;';
-    const aimFill = document.createElement('div');
-    aimFill.style.cssText = 'position:absolute;top:0;height:100%;background:#44aaff;width:4px;left:50%;';
-    aimWrap.appendChild(aimFill);
-    const aimCenter = document.createElement('div');
-    aimCenter.style.cssText = 'position:absolute;top:0;left:50%;width:1px;height:100%;background:#fff;';
-    aimWrap.appendChild(aimCenter);
-
-    const scoreEl = document.createElement('div');
-    scoreEl.style.cssText = 'font:11px monospace;color:#ddd;background:rgba(0,0,0,.55);padding:2px 6px;border-radius:3px;white-space:nowrap;';
-
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.textContent = 'ENTER';
-    btn.style.cssText = [
-        'width:72px', 'height:72px', 'border-radius:50%',
-        'border:2px solid #222', 'background:#1f5a8a', 'color:#fff',
-        'font:bold 12px monospace', 'cursor:pointer', 'padding:0',
-        'box-shadow:0 4px 12px rgba(0,0,0,.5)', 'touch-action:none'
-    ].join(';');
-
-    const exitBtn = document.createElement('button');
-    exitBtn.type = 'button';
-    exitBtn.textContent = 'EXIT';
-    exitBtn.style.cssText = 'padding:6px 18px;background:#8a1f1f;color:#fff;border:0;border-radius:6px;font:bold 12px monospace';
-    exitBtn.addEventListener('click', exitBowlingMode);
-
-    container.appendChild(handle);
-    container.appendChild(phaseEl);
-    container.appendChild(powerWrap);
-    container.appendChild(aimWrap);
-    container.appendChild(scoreEl);
-    container.appendChild(btn);
-    container.appendChild(exitBtn);
-
-    // At document-start the body may not exist yet
-    function mountUI() { document.body.appendChild(container); }
+    function mountUI() {
+        all.forEach(e => document.body.appendChild(e));
+        for (const id of ['pbRows', 'pbBanner', 'pbPow', 'pbAim', 'pbGo', 'pbExit', 'pbRoom', 'pbColor', 'pbMute', 'pbWho', 'pbFinal', 'pbAgain']) ui[id] = document.getElementById(id);
+        const press = (el, fn) => el.addEventListener('pointerdown', e => { e.preventDefault(); e.stopPropagation(); unlockAudio(); fn(); });
+        press(openBox, enterBowlingMode);
+        press(ui.pbGo, onBowlTap);
+        ui.pbExit.addEventListener('click', exitBowlingMode);
+        ui.pbRoom.addEventListener('click', askRoom);
+        ui.pbAgain.addEventListener('click', () => { newGame(net.game + 1); publish(); });
+        ui.pbMute.addEventListener('click', () => { muted = !muted; rumble(0); ui.pbMute.textContent = muted ? 'SOUND OFF' : 'SOUND ON'; });
+        ui.pbColor.value = '#' + net.color.toString(16).padStart(6, '0');
+        ui.pbColor.addEventListener('input', () => {
+            net.color = parseInt(ui.pbColor.value.slice(1), 16);
+            save();
+            if (own.ball) own.ball.material.color.setHex(net.color);
+            if (state.ball) state.ball.mesh.material.color.setHex(net.color);
+        });
+    }
     if (document.body) mountUI();
     else document.addEventListener('DOMContentLoaded', mountUI);
 
+    function rowHTML(name, rolls, active) {
+        const c = card(rolls);
+        let h = '<div class="pbRow"><div class="pbName">' + name + '</div>';
+        for (let i = 0; i < 10; i++) {
+            const f = c.frames[i] || { marks: [], sum: '' };
+            h += '<div class="' + (active && i === c.done ? 'pbNow' : '') + '"><i>' + f.marks.join('') + '</i>' + f.sum + '</div>';
+        }
+        return h + '<div class="pbTot">' + c.total + '</div></div>';
+    }
+
+    const shown = {};
+    function set(key, value, apply) { if (shown[key] !== value) { shown[key] = value; apply(value); } }
+
     function updateUI() {
-        const counters = ' net:' + net.status + (state.bowlingMode ? ' ' + turnText() : '');
+        if (!ui.pbGo) return;
+        const on = state.bowlingMode;
+        set('on', on, v => {
+            openBox.style.display = v ? 'none' : '';
+            cardBox.style.display = panel.style.display = v ? '' : 'none';
+        });
+        const over = on && matchOver();
+        set('over', over, v => { win.style.display = v ? '' : 'none'; });
+        set('pop', on && state.phase === 'result' ? state.resultText : '', v => { pop.textContent = v; });
+        if (!on) return;
         drawBoard();
-        if (!state.bowlingMode) {
-            phaseEl.textContent = 'BOWLING: OFF';
-            btn.textContent = 'ENTER';
-            btn.style.background = '#1f5a8a';
-            scoreEl.textContent = counters;
-            powerFill.style.width = '0%';
-            aimFill.style.left = '50%';
-            return;
+        const turn = myTurn();
+        const them = oppHere() ? net.opp.rolls : [];
+        set('rows', JSON.stringify([net.rolls, them, turn]), () => {
+            ui.pbRows.innerHTML = rowHTML('YOU', net.rolls, turn) + rowHTML('THEM', them, !turn && !!oppHere());
+        });
+        set('banner', turnText() + ' · ' + net.room, v => { ui.pbBanner.textContent = v; });
+        const p = state.phase;
+        set('go', p === 'ready' ? (turn ? 'BOWL' : 'WAIT') : p === 'power' || p === 'aim' ? 'LOCK' : '...', v => {
+            ui.pbGo.textContent = v;
+            ui.pbGo.classList.toggle('off', v === 'WAIT' || v === '...');
+        });
+        ui.pbPow.style.width = (p === 'power' ? state.power : p === 'aim' ? state.powerLocked : 0) * 100 + '%';
+        // positive aim moves toward +x, which is on the left of the screen
+        ui.pbAim.style.left = (1 - (p === 'aim' ? state.aim : 0)) * 50 + '%';
+        if (over) {
+            const a = card(net.rolls).total, b = card(net.opp.rolls).total;
+            set('final', a + ':' + b, () => {
+                ui.pbWho.textContent = a > b ? 'YOU WIN!' : a < b ? 'THEY WIN' : 'DRAW';
+                ui.pbFinal.textContent = a + '  –  ' + b;
+            });
         }
-        phaseEl.textContent = 'PHASE: ' + state.phase.toUpperCase();
-        if (state.phase === 'power') {
-            powerFill.style.width = (state.power * 100) + '%';
-            btn.textContent = 'LOCK';
-            btn.style.background = '#8a5a1f';
-        } else if (state.phase === 'aim') {
-            powerFill.style.width = (state.powerLocked * 100) + '%';
-            aimFill.style.left = ((state.aim + 1) / 2 * 100) + '%';
-            btn.textContent = 'LOCK';
-            btn.style.background = '#1f8a5a';
-        } else if (state.phase === 'rolling' || state.phase === 'throwing') {
-            btn.textContent = '...';
-            btn.style.background = '#555';
-            powerFill.style.width = '0%';
-            aimFill.style.left = '50%';
-        } else if (state.phase === 'result') {
-            btn.textContent = 'NEXT';
-            btn.style.background = '#8a1f5a';
-            powerFill.style.width = '0%';
-            aimFill.style.left = '50%';
-        } else {
-            btn.textContent = myTurn() ? 'BOWL' : 'WAIT';
-            btn.style.background = '#1f5a8a';
-            powerFill.style.width = '0%';
-            aimFill.style.left = '50%';
-        }
-        const pct = Math.round(state.powerLocked * 100);
-        const aimStr = state.aimLocked >= 0 ? '+' + state.aimLocked.toFixed(2) : state.aimLocked.toFixed(2);
-        let status = 'P:' + pct + '% A:' + aimStr + ' K:' + state.score;
-        if (state.resultText) status += ' ' + state.resultText;
-        if (state.backCount) status += ' back:' + state.backCount;
-        scoreEl.textContent = status + counters;
     }
-
-    // ============ Input ============
-    const MOVE_THRESHOLD = 8;
-    const TOUCH_GUARD_MS = 600;
-    let lastTouch = 0;
-    let drag = null;
-    const pointOf = e => (e.touches && e.touches[0]) || e;
-
-    function startDrag(e) {
-        const p = pointOf(e);
-        drag = { sx: p.clientX, sy: p.clientY, left: container.offsetLeft, top: container.offsetTop, moved: false };
-    }
-    function moveDrag(e) {
-        if (!drag) return;
-        const p = pointOf(e);
-        const dx = p.clientX - drag.sx, dy = p.clientY - drag.sy;
-        if (!drag.moved && Math.hypot(dx, dy) < MOVE_THRESHOLD) return;
-        drag.moved = true;
-        container.style.left = Math.max(0, Math.min(window.innerWidth - container.offsetWidth, drag.left + dx)) + 'px';
-        container.style.top = Math.max(0, Math.min(window.innerHeight - container.offsetHeight, drag.top + dy)) + 'px';
-        container.style.right = 'auto';
-        e.preventDefault();
-    }
-
-    // Handle drag
-    handle.addEventListener('touchstart', e => { lastTouch = Date.now(); startDrag(e); }, { passive: true });
-    handle.addEventListener('touchmove', e => { lastTouch = Date.now(); moveDrag(e); }, { passive: false });
-    handle.addEventListener('touchend', () => { lastTouch = Date.now(); drag = null; });
-    handle.addEventListener('touchcancel', () => { lastTouch = Date.now(); drag = null; });
-    handle.addEventListener('mousedown', e => { if (Date.now() - lastTouch < TOUCH_GUARD_MS) return; startDrag(e); });
-    window.addEventListener('mousemove', e => { if (Date.now() - lastTouch < TOUCH_GUARD_MS) return; moveDrag(e); });
-    window.addEventListener('mouseup', () => { if (Date.now() - lastTouch < TOUCH_GUARD_MS) return; drag = null; });
-
-    // Bowl button
-    btn.addEventListener('touchstart', () => { lastTouch = Date.now(); }, { passive: true });
-    btn.addEventListener('touchend', e => {
-        lastTouch = Date.now();
-        e.preventDefault();
-        if (!state.bowlingMode) enterBowlingMode();
-        else onBowlTap();
-    }, { passive: false });
-    btn.addEventListener('touchcancel', () => { lastTouch = Date.now(); });
-    btn.addEventListener('mousedown', e => {
-        if (Date.now() - lastTouch < TOUCH_GUARD_MS) return;
-        e.preventDefault();
-        if (!state.bowlingMode) enterBowlingMode();
-        else onBowlTap();
-    });
 
     // ============ Public API ============
     window.__pbBowling = {
         getState: () => ({
-            laneId, laneBase,
-            net: net.status, room: net.room,
+            net: net.status, room: net.room, rolls: net.rolls.slice(),
             bowlingMode: state.bowlingMode,
             phase: state.phase,
             power: state.power,
             powerLocked: state.powerLocked,
             aim: state.aim,
             aimLocked: state.aimLocked,
-            score: state.score,
+            score: card(net.rolls).total,
             backCount: state.backCount,
             errors: state.errors.slice(),
             alley: state.alleyRoot ? { x: state.alleyX, y: state.alleyY, z: state.alleyZ } : null
@@ -1256,5 +1265,5 @@
         reset: resetForNextThrow
     };
 
-    console.log('[Bowling v2] loaded, lane', laneId, 'base', laneBase);
+    console.log('[PixlBowling] loaded');
 })();
