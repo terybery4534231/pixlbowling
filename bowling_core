@@ -127,6 +127,7 @@
                 game: net.game, rolls: net.rolls, down: net.down, color: net.color }));
         } catch (e) {}
     }
+    const solo = () => net.room === 'sp';   // type sp as the room code to play alone
     const enc = new TextEncoder(), dec = new TextDecoder();
     const str = t => { const b = enc.encode(t); return [b.length >> 8, b.length & 255, ...b]; };
     const topic = () => 'pbskyalley/v3/' + encodeURIComponent(net.room);
@@ -139,6 +140,7 @@
     }
 
     function connect() {
+        if (solo()) return;
         net.status = 'connecting';
         try { net.ws = new WS(BROKER, 'mqtt'); } catch (e) { net.status = 'blocked'; logErr(e.message); return; }
         net.ws.binaryType = 'arraybuffer';
@@ -148,7 +150,8 @@
             for (const byte of new Uint8Array(ev.data)) net.buf.push(byte);
             readPackets();
         };
-        net.ws.onclose = () => { net.status = 'lost'; setTimeout(connect, 2000); };
+        const ws = net.ws;
+        ws.onclose = () => { net.status = 'lost'; setTimeout(() => { if (net.ws === ws) connect(); }, 2000); };
     }
     setInterval(() => packet(0xC0, []), 20000);
 
@@ -173,7 +176,7 @@
     }
 
     function publish(extra) {
-        if (net.status !== 'on') return;
+        if (net.status !== 'on' || solo()) return;
         const b = state.ball;
         const data = Object.assign({
             id: myId, game: net.game, rolls: net.rolls, col: net.color,
@@ -198,7 +201,7 @@
     }
 
     function onPeer(m) {
-        if (!m || m.id === myId) return;
+        if (!m || m.id === myId || solo()) return;
         const now = performance.now();
         if (net.opp && net.opp.id !== m.id && now - net.opp.seen < 5000) return; // room is full
         if (m.bye) { if (net.opp && net.opp.id === m.id) net.opp = null; return; }
@@ -224,18 +227,20 @@
     const oppHere = () => net.opp && performance.now() - net.opp.seen < 5000;
     // One turn is one frame. Fewer finished frames goes first; on a tie the lower id goes
     function myTurn() {
+        if (solo()) return card(net.rolls).done < 10;
         if (!oppHere()) return false;
         const a = card(net.rolls).done, b = card(net.opp.rolls).done;
         return a < 10 && (a < b || (a === b && myId < net.opp.id));
     }
-    const matchOver = () => !!oppHere() && card(net.rolls).done === 10 && card(net.opp.rolls).done === 10;
-    const turnText = () => net.status !== 'on' ? 'NET ' + net.status.toUpperCase()
+    const matchOver = () => solo() ? card(net.rolls).done === 10 : !!oppHere() && card(net.rolls).done === 10 && card(net.opp.rolls).done === 10;
+    const turnText = () => solo() ? (matchOver() ? 'GAME OVER' : 'SINGLE PLAYER')
+        : net.status !== 'on' ? 'NET ' + net.status.toUpperCase()
         : !oppHere() ? 'WAITING FOR PLAYER 2' : matchOver() ? 'GAME OVER' : myTurn() ? 'YOUR TURN' : 'THEIR TURN';
 
     function drawBoard() {
         const bd = state.board;
         if (!bd || !state.bowlingMode) return;
-        const lines = ['YOU: ' + card(net.rolls).total, 'THEM: ' + (oppHere() ? card(net.opp.rolls).total : '-'), turnText()];
+        const lines = ['YOU: ' + card(net.rolls).total, solo() ? '' : 'THEM: ' + (oppHere() ? card(net.opp.rolls).total : '-'), turnText()];
         const key = lines.join('|');
         if (key === bd.key) return;
         bd.key = key;
@@ -632,7 +637,7 @@
         if (!T || !me || !state.scene) { logErr('not ready'); return; }
 
         if (!net.room && !askRoom()) return;
-        if (!net.ws) connect();
+        if (!net.ws) connect();   // does nothing in single player
 
         // Fixed sky anchor, the same for every player
         const skyY = 300, ax = 0, az = 0;
@@ -1164,13 +1169,15 @@
     const ui = {};
 
     function askRoom() {
-        const r = (window.prompt('Room code (same for both players)', net.room || 'alley1') || '').trim().toLowerCase();
+        const r = (window.prompt('Room code (same for both players, or sp to play alone)', net.room || 'alley1') || '').trim().toLowerCase();
         if (!r) return false;
         if (r !== net.room) {
             publish({ bye: 1 });
             net.room = r; net.opp = null; net.lastOpp = '';
             newGame(0);
-            if (net.ws) { net.status = 'connecting'; net.ws.close(); }
+            if (net.ws) { net.ws.onclose = null; net.ws.close(); net.ws = null; }
+            net.status = 'off';
+            if (state.bowlingMode) connect();
         }
         return true;
     }
@@ -1223,8 +1230,8 @@
         drawBoard();
         const turn = myTurn();
         const them = oppHere() ? net.opp.rolls : [];
-        set('rows', JSON.stringify([net.rolls, them, turn]), () => {
-            ui.pbRows.innerHTML = rowHTML('YOU', net.rolls, turn) + rowHTML('THEM', them, !turn && !!oppHere());
+        set('rows', JSON.stringify([net.rolls, them, turn, solo()]), () => {
+            ui.pbRows.innerHTML = rowHTML('YOU', net.rolls, turn) + (solo() ? '' : rowHTML('THEM', them, !turn && !!oppHere()));
         });
         set('banner', turnText() + ' · ' + net.room, v => { ui.pbBanner.textContent = v; });
         const p = state.phase;
@@ -1236,10 +1243,10 @@
         // positive aim moves toward +x, which is on the left of the screen
         ui.pbAim.style.left = (1 - (p === 'aim' ? state.aim : 0)) * 50 + '%';
         if (over) {
-            const a = card(net.rolls).total, b = card(net.opp.rolls).total;
+            const a = card(net.rolls).total, b = solo() ? null : card(net.opp.rolls).total;
             set('final', a + ':' + b, () => {
-                ui.pbWho.textContent = a > b ? 'YOU WIN!' : a < b ? 'THEY WIN' : 'DRAW';
-                ui.pbFinal.textContent = a + '  –  ' + b;
+                ui.pbWho.textContent = b === null ? 'FINAL SCORE' : a > b ? 'YOU WIN!' : a < b ? 'THEY WIN' : 'DRAW';
+                ui.pbFinal.textContent = b === null ? a : a + '  –  ' + b;
             });
         }
     }
