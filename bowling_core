@@ -4,7 +4,7 @@
     'use strict';
 
     // ============ Constants ============
-    const VERSION = '6.0.0';   // shown under the ROOM button
+    const VERSION = '6.0.1';   // shown under the ROOM button
 
     // Alley geometry (local coordinates relative to alley root)
     const LANE_WIDTH  = 8;
