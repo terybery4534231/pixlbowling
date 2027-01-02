@@ -28,8 +28,8 @@
 
     // Timing
     const POWER_CYCLE_MS = 1400;
-    const AIM_CYCLE_MS   = 750;   // faster sweep, so the centre is hard to catch
-    const RESULT_HOLD_MS = 3200;
+    const AIM_CYCLE_MS   = 900;   // faster sweep, so the centre is hard to catch
+    const RESULT_HOLD_MS = 2000;
 
     // Ball launch tuning
     const BALL_MIN_SPEED = 18;
