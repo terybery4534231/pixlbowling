@@ -4,7 +4,7 @@
     'use strict';
 
     // ============ Constants ============
-    const VERSION = '5.1.0';   // shown under the ROOM button
+    const VERSION = '6.0.0';   // shown under the ROOM button
 
     // Alley geometry (local coordinates relative to alley root)
     const LANE_WIDTH  = 8;
@@ -25,18 +25,15 @@
     ];
 
     const PLAYER_LOCAL_Z = -6;
-    const REACH = 2.3;        // how far a flying pin can knock another
 
     // Timing
     const POWER_CYCLE_MS = 1400;
-    const AIM_CYCLE_MS   = 1200;
+    const AIM_CYCLE_MS   = 750;   // faster sweep, so the centre is hard to catch
     const RESULT_HOLD_MS = 3200;
 
     // Ball launch tuning
     const BALL_MIN_SPEED = 18;
     const BALL_MAX_SPEED = 34;
-    const BALL_LATERAL   = 8;   // lateral velocity per unit aim
-    const BALL_GRAVITY   = 26;
 
     // ============ State ============
     const state = {
@@ -48,6 +45,7 @@
         phase: 'ready',
         phaseStart: 0,
         power: 0, powerLocked: 0,
+        aimOffset: 0.25, aimCycle: AIM_CYCLE_MS,
         aim: 0, aimLocked: 0,
         backCount: 0,
         errors: [],
@@ -132,7 +130,7 @@
     const solo = () => net.room === 'sp';   // type sp as the room code to play alone
     const enc = new TextEncoder(), dec = new TextDecoder();
     const str = t => { const b = enc.encode(t); return [b.length >> 8, b.length & 255, ...b]; };
-    const topic = () => 'pbskyalley/v3/' + encodeURIComponent(net.room);
+    const topic = () => 'pbskyalley/v4/' + encodeURIComponent(net.room);
 
     function packet(head, body) {
         const len = [];
@@ -184,7 +182,10 @@
             id: myId, game: net.game, rolls: net.rolls, col: net.color,
             av: state.me && state.me.avatar, ph: state.phase, anim: net.anim,
             ball: b && state.phase !== 'ready' ? [b.x, b.y, b.z] : null,
-            pins: state.pins.map(p => [p.x, p.y, p.z, p.rotX, p.rotZ, p.gone ? 1 : 0])
+            pins: state.pins.map(p => {
+                const v = p.group.position, q = p.group.quaternion;
+                return [v.x, v.y, v.z, q.x, q.y, q.z, q.w, p.gone ? 1 : 0];
+            })
         }, extra);
         packet(0x30, [...str(topic()), ...enc.encode(JSON.stringify(data))]);
         net.last = performance.now();
@@ -221,8 +222,8 @@
         if (m.ph === 'ready') peer.start = 0;
         peer.rollAt = m.ball ? [m.ball[0] + LANE_GAP, m.ball[1], m.ball[2]] : null;
         (m.pins || []).slice(0, peer.pins.length).forEach((p, i) => {
-            peer.pins[i].to = [p[0] + LANE_GAP, p[1], p[2], p[3], p[4]];
-            peer.pins[i].group.visible = !p[5];
+            peer.pins[i].to = [p[0] + LANE_GAP, p[1], p[2], p[3], p[4], p[5], p[6]];
+            peer.pins[i].group.visible = !p[7];
         });
     }
 
@@ -351,7 +352,7 @@
     function standPins() {
         peer.pins.forEach((p, i) => {
             p.group.visible = true;
-            p.to = [state.alleyX + LANE_GAP + PINS_LOCAL[i][0], state.alleyY, state.alleyZ + PINS_LOCAL[i][1], 0, 0];
+            p.to = [state.alleyX + LANE_GAP + PINS_LOCAL[i][0], state.alleyY, state.alleyZ + PINS_LOCAL[i][1], 0, 0, 0, 1];
         });
     }
 
@@ -405,10 +406,11 @@
         if (!here) standPins();
         for (const p of peer.pins) {
             const g = p.group, k = Math.min(1, dt * 12);
-            g.position.x += (p.to[0] - g.position.x) * k;
-            g.position.z += (p.to[2] - g.position.z) * k;
-            g.rotation.x += (p.to[3] - g.rotation.x) * k;
-            g.rotation.z += (p.to[4] - g.rotation.z) * k;
+            const v = g.position, q = g.quaternion, t = p.to;
+            v.set(v.x + (t[0] - v.x) * k, v.y + (t[1] - v.y) * k, v.z + (t[2] - v.z) * k);
+            const flip = q.x * t[3] + q.y * t[4] + q.z * t[5] + q.w * t[6] < 0 ? -1 : 1;
+            q.set(q.x + (flip * t[3] - q.x) * k, q.y + (flip * t[4] - q.y) * k,
+                q.z + (flip * t[5] - q.z) * k, q.w + (flip * t[6] - q.w) * k).normalize();
         }
     }
 
@@ -638,6 +640,7 @@
         const me = state.me;
         if (!T || !me || !state.scene) { logErr('not ready'); return; }
 
+        loadPhysics();
         if (!net.room && !askRoom()) return;
         if (!net.ws) connect();   // does nothing in single player
 
@@ -774,12 +777,83 @@
                 idx: i, group,
                 x: wx, z: wz, y: wy,
                 homeX: wx, homeZ: wz,
-                vx: 0, vz: 0,
-                rotX: 0, rotZ: 0,
-                tRotX: 0, tRotZ: 0,
-                hit: false, down: gone, gone
+                body: null, down: gone, gone
             });
         }
+    }
+
+    // ============ Real physics (cannon.js rigid bodies) ============
+    const CANNON_URL = 'https://cdnjs.cloudflare.com/ajax/libs/cannon.js/0.6.2/cannon.min.js';
+    const PIN_COM = 1.05;        // height of a pin's centre of mass (low, like a real pin)
+    const TUNE = { ball: 7, pin: 1.2, bounce: 0.65, grip: 0.35 };   // raise pin for fewer strikes
+    let physicsState = 'idle';
+    const lib = () => window.CANNON || (typeof unsafeWindow !== 'undefined' && unsafeWindow.CANNON);
+    function loadPhysics() {
+        if (lib() || physicsState === 'loading') return;
+        physicsState = 'loading';
+        const tag = document.createElement('script');
+        tag.src = CANNON_URL;
+        tag.onerror = () => { physicsState = 'failed'; tag.remove(); };
+        (document.head || document.documentElement).appendChild(tag);
+    }
+
+    // A fresh world holding the standing pins and the moving ball
+    function makeWorld(C, ax, ay, az, standing, shot) {
+        const world = new C.World();
+        world.gravity.set(0, -30, 0);
+        world.solver.iterations = 12;
+        world.allowSleep = true;
+        const mat = { lane: new C.Material('lane'), ball: new C.Material('ball'), pin: new C.Material('pin') };
+        const touch = (a, b, friction, restitution) =>
+            world.addContactMaterial(new C.ContactMaterial(mat[a], mat[b], { friction, restitution }));
+        touch('lane', 'ball', 0.02, 0.05);
+        touch('lane', 'pin', TUNE.grip, 0.25);
+        touch('ball', 'pin', 0.1, TUNE.bounce);
+        touch('pin', 'pin', 0.15, TUNE.bounce);
+
+        const solid = (shape, x, y, z) => {
+            const body = new C.Body({ mass: 0, material: mat.lane });
+            body.addShape(shape);
+            body.position.set(x, y, z);
+            world.addBody(body);
+            return body;
+        };
+        solid(new C.Plane(), ax, ay, az).quaternion.setFromAxisAngle(new C.Vec3(1, 0, 0), -Math.PI / 2);
+        for (const side of [-1, 1]) solid(new C.Box(new C.Vec3(0.3, 2, 10)), ax + side * (LANE_HALF + 1), ay + 2, az + 44);
+        solid(new C.Box(new C.Vec3(LANE_HALF + 2, 3, 0.3)), ax, ay + 3, az + LANE_LENGTH);
+
+        const pins = standing.map(([x, z]) => {
+            const body = new C.Body({ mass: TUNE.pin, material: mat.pin });
+            const neck = new C.Cylinder(0.24, 0.34, 2.7, 8);
+            const up = new C.Quaternion();
+            up.setFromAxisAngle(new C.Vec3(1, 0, 0), -Math.PI / 2);
+            neck.transformAllPoints(new C.Vec3(), up);
+            body.addShape(neck, new C.Vec3(0, 1.35 - PIN_COM, 0));
+            body.addShape(new C.Sphere(0.42), new C.Vec3(0, 0.8 - PIN_COM, 0));
+            body.position.set(x, ay + PIN_COM, z);
+            body.linearDamping = 0.05;
+            body.angularDamping = 0.1;
+            body.sleepSpeedLimit = 0.25;
+            body.sleepTimeLimit = 0.4;
+            world.addBody(body);
+            body.sleep();
+            return body;
+        });
+
+        const ball = new C.Body({ mass: TUNE.ball, material: mat.ball });
+        ball.addShape(new C.Sphere(BALL_R));
+        ball.position.set(shot.x, shot.y, shot.z);
+        ball.velocity.set(shot.vx, 0, shot.vz);
+        ball.angularVelocity.set(shot.vz / BALL_R, 0, -shot.vx / BALL_R);   // already rolling
+        ball.linearDamping = 0.03;
+        ball.allowSleep = false;
+        world.addBody(ball);
+        return { world, ball, pins };
+    }
+
+    // Standing means still upright and still on the lane
+    function isDown(C, body, ay) {
+        return body.quaternion.vmult(new C.Vec3(0, 1, 0)).y < 0.7 || body.position.y < ay + 0.5;
     }
 
     function launchBall(hand) {
@@ -789,7 +863,7 @@
 
         const mesh = buildBallMesh(T, net.color);
         const startX = state.alleyX;
-        const startY = hand.y;
+        const startY = state.alleyY + BALL_R;      // always released onto the lane
         const startZ = hand.z;
         mesh.position.set(startX, startY, startZ);
         state.scene.add(mesh);
@@ -798,15 +872,20 @@
         const aim = state.aimLocked;
         const speed = BALL_MIN_SPEED + power * (BALL_MAX_SPEED - BALL_MIN_SPEED);
 
+        const C = lib();
+        const live = state.pins.filter(p => !p.gone);
+        const sim = makeWorld(C, state.alleyX, state.alleyY, state.alleyZ, live.map(p => [p.homeX, p.homeZ]),
+            { x: startX, y: startY, z: startZ, vx: aim * speed * 0.13, vz: speed });
+        live.forEach((p, i) => {
+            p.body = sim.pins[i];
+            p.body.addEventListener('collide', e => {
+                if (Math.abs(e.contact.getImpactVelocityAlongNormal()) > 3) crack();
+            });
+        });
         state.ball = {
-            mesh,
+            mesh, sim,
             x: startX, y: startY, z: startZ,
-            vx: aim * BALL_LATERAL,
-            vy: 0,
-            vz: speed,
-            spinPhase: 0,
-            resting: false,
-            restT: 0
+            vz: speed, gutter: 0, resting: false, calm: 0
         };
     }
 
@@ -820,9 +899,12 @@
         const now = performance.now();
         if (state.phase === 'ready') {
             if (!myTurn()) return;
+            if (!lib()) { loadPhysics(); return; }
             startPhase('power');
         } else if (state.phase === 'power') {
             state.powerLocked = state.power;
+            state.aimOffset = (Math.random() < 0.5 ? 0.25 : 0.75) + (Math.random() - 0.5) * 0.2;
+            state.aimCycle = AIM_CYCLE_MS * (0.85 + Math.random() * 0.3);
             startPhase('aim');
         } else if (state.phase === 'aim') {
             state.aimLocked = state.aim;
@@ -914,129 +996,54 @@
             const t = (now - state.phaseStart) / POWER_CYCLE_MS;
             state.power = (Math.sin(t * Math.PI * 2 - Math.PI / 2) + 1) / 2;
         } else if (state.phase === 'aim') {
-            const t = (now - state.phaseStart) / AIM_CYCLE_MS;
+            const t = (now - state.phaseStart) / state.aimCycle + state.aimOffset;
             state.aim = Math.sin(t * Math.PI * 2);
         }
 
         if (state.phase === 'rolling' && state.ball) {
-            const b = state.ball;
-            const floorY = state.alleyY;
+            const b = state.ball, C = lib(), floorY = state.alleyY;
+            b.sim.world.step(1 / 120, dt, 12);
 
-            // Gravity + motion
-            b.vy -= BALL_GRAVITY * dt;
-            b.x += b.vx * dt;
-            b.z += b.vz * dt;
-            b.y += b.vy * dt;
-
-            // Lateral damping (ball naturally straightens)
-            b.vx *= Math.max(0, 1 - 1.5 * dt);
-            // Small forward damping
-            b.vz *= Math.max(0, 1 - 0.15 * dt);
-
-            // Floor
-            if (b.y <= floorY + BALL_R) {
-                b.y = floorY + BALL_R;
-                b.vy = 0;
+            const body = b.sim.ball;
+            if (!b.gutter && !b.resting) {
+                b.x = body.position.x; b.y = body.position.y; b.z = body.position.z;
+                b.vz = body.velocity.z;
+                const q = body.quaternion;
+                b.mesh.quaternion.set(q.x, q.y, q.z, q.w);
+                // Gutter: the ball drops in and can't touch the pins
+                if (Math.abs(b.x - state.alleyX) > LANE_HALF - 0.3 && b.z - state.alleyZ < 39) {
+                    b.gutter = Math.sign(b.x - state.alleyX);
+                    burst(140, 0.35, 1.2);
+                    b.sim.world.remove(body);
+                }
             }
-
-            // Gutter: the ball drops in and can't touch the pins
-            const localX = b.x - state.alleyX;
-            const localZ = b.z - state.alleyZ;
-            if (!b.gutter && Math.abs(localX) > LANE_HALF - 0.3 && localZ < 39) {
-                b.gutter = Math.sign(localX);
-                burst(140, 0.35, 1.2);
-            }
-            if (b.gutter) {
+            if (b.gutter && !b.resting) {
                 b.x = state.alleyX + b.gutter * (LANE_HALF + 0.3);
                 b.y = floorY + BALL_R - 0.4;
-                b.vx = 0;
+                b.z += b.vz * dt;
             }
-            if (localZ > LANE_LENGTH - 0.5) { b.z = state.alleyZ + LANE_LENGTH - 0.5; b.vz = 0; b.resting = true; }
+            // The ball drops into the pit at the back
+            if (!b.resting && (b.z - state.alleyZ > LANE_LENGTH - 1.5 || Math.abs(b.vz) < 0.5)) {
+                b.resting = true;
+                if (!b.gutter) b.sim.world.remove(body);
+                b.mesh.visible = false;
+            }
+            b.mesh.position.set(b.x, b.y, b.z);
             rumble(b.resting ? 0 : Math.min(0.9, b.vz / 30));
 
-            // Ball <-> pin collisions
+            let moving = false;
+            const offset = new C.Vec3();
             for (const p of state.pins) {
-                if (p.down || b.gutter) continue;
-                const dx = p.x - b.x;
-                const dz = p.z - b.z;
-                const dist = Math.hypot(dx, dz);
-                if (dist < BALL_R + PIN_R) {
-                    const nx = dx / (dist || 1);
-                    const nz = dz / (dist || 1);
-                    const rel = b.vx * nx + b.vz * nz;
-                    if (rel > 0.5) {
-                        p.vx += nx * rel * 0.55 + (Math.random() - 0.5) * 3;
-                        p.vz += nz * rel * 0.45;
-                        p.hit = true;
-                        crack();
-                        b.vx -= nx * rel * 0.15;
-                        b.vz -= nz * rel * 0.15;
-                        const overlap = (BALL_R + PIN_R - dist) + 0.01;
-                        b.x -= nx * overlap;
-                        b.z -= nz * overlap;
-                    }
-                }
+                if (p.gone || !p.body) continue;
+                const q = p.body.quaternion;
+                q.vmult(new C.Vec3(0, PIN_COM, 0), offset);
+                p.group.position.set(p.body.position.x - offset.x, p.body.position.y - offset.y, p.body.position.z - offset.z);
+                p.group.quaternion.set(q.x, q.y, q.z, q.w);
+                if (p.body.velocity.norm() > 0.3 || p.body.angularVelocity.norm() > 0.5) moving = true;
             }
 
-            // Render ball
-            b.mesh.position.set(b.x, b.y, b.z);
-            b.spinPhase += Math.hypot(b.vx, b.vz) * dt;
-            b.mesh.rotation.x = -b.spinPhase * 0.5;
-
-            // Ball settle
-            const speed = Math.hypot(b.vx, b.vz);
-            if (speed < 0.3) {
-                b.restT += dt;
-                if (b.restT > 0.7) b.resting = true;
-            } else {
-                b.restT = 0;
-            }
-
-            // Pin motion
-            let anyPinMoving = false;
-            for (const p of state.pins) {
-                if (Math.hypot(p.vx, p.vz) > 0.05) anyPinMoving = true;
-                p.x += p.vx * dt;
-                p.z += p.vz * dt;
-                const keep = Math.max(0, 1 - 2.5 * dt);
-                p.vx *= keep; p.vz *= keep;
-
-                // Any pin that takes a hit topples in the direction it is moving
-                if (p.hit && !p.down) {
-                    const len = Math.hypot(p.vx, p.vz) || 1;
-                    p.tRotX = p.vz / len * 1.55;
-                    p.tRotZ = -p.vx / len * 1.55;
-                    p.down = true;
-                }
-                if (p.down) {
-                    p.rotX += (p.tRotX - p.rotX) * Math.min(1, dt * 8);
-                    p.rotZ += (p.tRotZ - p.rotZ) * Math.min(1, dt * 8);
-                    if (Math.abs(p.tRotX - p.rotX) > 0.03 || Math.abs(p.tRotZ - p.rotZ) > 0.03) anyPinMoving = true;
-                }
-                p.group.position.set(p.x, p.y, p.z);
-                p.group.rotation.x = p.rotX;
-                p.group.rotation.z = p.rotZ;
-            }
-
-            // Pin <-> pin: a flying pin reaches further because it lies on its side
-            for (const a of state.pins) {
-                const av = Math.hypot(a.vx, a.vz);
-                if (a.gone || av < 1.2) continue;
-                for (const c of state.pins) {
-                    if (c === a || c.down) continue;
-                    const dx = c.x - a.x, dz = c.z - a.z, dist = Math.hypot(dx, dz) || 1;
-                    if (dist > REACH || (a.vx * dx + a.vz * dz) / dist < 1) continue;
-                    c.vx += dx / dist * av * 0.65 + (Math.random() - 0.5) * 2;
-                    c.vz += dz / dist * av * 0.65;
-                    a.vx *= 0.75; a.vz *= 0.75;
-                    c.hit = true;
-                    crack();
-                }
-            }
-
-            // Settle detection
-            if (now - state.phaseStart > 7000) b.resting = true;
-            if (b.resting && !anyPinMoving) finishRoll();
+            b.calm = b.resting && !moving ? b.calm + dt : 0;
+            if (b.calm > 0.5 || now - state.phaseStart > 8000) finishRoll();
         }
 
         if (state.phase === 'result') {
@@ -1045,6 +1052,7 @@
     }
 
     function finishRoll() {
+        for (const p of state.pins) p.down = p.gone || (!!p.body && isDown(lib(), p.body, state.alleyY));
         const knocked = state.pins.filter(p => p.down && !p.gone).length;
         const full = net.down.length === 0;
         net.rolls.push(knocked);
@@ -1236,7 +1244,7 @@
         set('rows', JSON.stringify([net.rolls, them, turn, solo()]), () => {
             ui.pbRows.innerHTML = rowHTML('YOU', net.rolls, turn) + (solo() ? '' : rowHTML('THEM', them, !turn && !!oppHere()));
         });
-        set('banner', turnText() + ' · ' + net.room, v => { ui.pbBanner.textContent = v; });
+        set('banner', lib() ? turnText() + ' · ' + net.room : physicsState === 'failed' ? 'PHYSICS BLOCKED' : 'LOADING PHYSICS', v => { ui.pbBanner.textContent = v; });
         const p = state.phase;
         set('go', p === 'ready' ? (turn ? 'BOWL' : 'WAIT') : p === 'power' || p === 'aim' ? 'LOCK' : '...', v => {
             ui.pbGo.textContent = v;
@@ -1244,7 +1252,8 @@
         });
         ui.pbPow.style.width = (p === 'power' ? state.power : p === 'aim' ? state.powerLocked : 0) * 100 + '%';
         // positive aim moves toward +x, which is on the left of the screen
-        ui.pbAim.style.left = (1 - (p === 'aim' ? state.aim : 0)) * 50 + '%';
+        const dot = p === 'aim' ? state.aim : p === 'ready' || p === 'power' ? 0 : state.aimLocked;
+        ui.pbAim.style.left = (1 - dot) * 50 + '%';
         if (over) {
             const a = card(net.rolls).total, b = solo() ? null : card(net.opp.rolls).total;
             set('final', a + ':' + b, () => {
